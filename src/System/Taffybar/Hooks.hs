@@ -29,8 +29,11 @@ import Control.Monad.IO.Class (liftIO)
 import Control.Monad.STM (atomically)
 import Control.Monad.Trans.Class
 import Control.Monad.Trans.Reader
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.MultiMap as MM
 import qualified Data.Set as Set
+import Data.Typeable (Typeable)
+import Data.Word (Word64)
 import System.Directory (doesDirectoryExist)
 import System.Environment.XDG.DesktopEntry
 import System.FSNotify (Event (eventIsDirectory, eventPath), EventIsDirectory (IsFile), startManager, watchDir)
@@ -93,6 +96,24 @@ withLogLevels =
 newtype DesktopEntryCacheWatch
   = DesktopEntryCacheWatch (IO ())
 
+newtype DesktopEntryCacheVersion
+  = DesktopEntryCacheVersion (IORef Word64)
+  deriving (Typeable)
+
+-- | Read the monotonic generation counter bumped whenever the desktop-entry
+-- cache is refreshed.
+getDesktopEntryCacheVersion :: TaffyIO Word64
+getDesktopEntryCacheVersion = do
+  DesktopEntryCacheVersion ref <-
+    getStateDefault $ DesktopEntryCacheVersion <$> liftIO (newIORef 0)
+  liftIO $ readIORef ref
+
+bumpDesktopEntryCacheVersion :: TaffyIO ()
+bumpDesktopEntryCacheVersion = do
+  DesktopEntryCacheVersion ref <-
+    getStateDefault $ DesktopEntryCacheVersion <$> liftIO (newIORef 0)
+  liftIO $ atomicModifyIORef' ref (\v -> (v + 1, ()))
+
 -- | Load the 'DesktopEntry' cache from 'Context' state.
 getDirectoryEntriesByClassName :: TaffyIO (MM.MultiMap String DesktopEntry)
 getDirectoryEntriesByClassName =
@@ -135,7 +156,9 @@ startDesktopEntryCacheWatch = do
 refreshDirectoryEntriesCache :: TaffyIO (MM.MultiMap String DesktopEntry)
 refreshDirectoryEntriesCache = do
   entries <- readDirectoryEntriesDefault
-  setState entries
+  result <- setState entries
+  bumpDesktopEntryCacheVersion
+  return result
 
 flushUpdates :: MV.MVar () -> IO ()
 flushUpdates updateSignal = do

@@ -47,7 +47,7 @@ where
 
 import qualified Control.Concurrent.MVar as MV
 import Control.Concurrent.STM.TChan (TChan)
-import Control.Monad (foldM, forM_, guard, when)
+import Control.Monad (foldM, forM_, guard, void, when)
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.Trans.Reader (ask, asks, runReaderT)
 import Data.Default (Default (..))
@@ -63,14 +63,10 @@ import qualified GI.Gdk.Structs.EventScroll as Gdk
 import qualified GI.GdkPixbuf.Objects.Pixbuf as Gdk
 import qualified GI.Gtk as Gtk
 import System.Taffybar.Context (Backend (..), TaffyIO, backend)
-import System.Taffybar.Information.EWMHDesktopInfo
-  ( ewmhWMIcon,
-  )
 import System.Taffybar.Information.Workspaces.EWMH
   ( EWMHWorkspaceProviderConfig,
     defaultEWMHWorkspaceProviderConfig,
     getEWMHWorkspaceStateChanAndVarWith,
-    workspaceUpdateEvents,
   )
 import System.Taffybar.Information.Workspaces.Hyprland
   ( HyprlandWorkspaceProviderConfig,
@@ -118,7 +114,8 @@ import System.Taffybar.Widget.Util
     windowStatusClassFromFlags,
   )
 import System.Taffybar.WindowIcon
-  ( pixBufFromColor,
+  ( getWindowIconCache,
+    pixBufFromColor,
   )
 
 data WorkspaceWidgetController = WorkspaceWidgetController
@@ -226,16 +223,12 @@ data WorkspaceEntry = WorkspaceEntry
 data WorkspaceCache = WorkspaceCache
   { cacheEntries :: M.Map WorkspaceIdentity WorkspaceEntry,
     cacheOrder :: [WorkspaceIdentity],
-    cacheLastWorkspaces :: [WorkspaceInfo],
-    cacheLastRevision :: Word64
+    cacheLastWorkspaces :: [WorkspaceInfo]
   }
 
 defaultChannelEWMHWorkspaceProviderConfig :: EWMHWorkspaceProviderConfig
 defaultChannelEWMHWorkspaceProviderConfig =
   defaultEWMHWorkspaceProviderConfig
-    { workspaceUpdateEvents =
-        ewmhWMIcon : workspaceUpdateEvents defaultEWMHWorkspaceProviderConfig
-    }
 
 defaultEWMHWorkspaceStateSource ::
   TaffyIO (TChan WorkspaceSnapshot, MV.MVar WorkspaceSnapshot)
@@ -337,9 +330,12 @@ hideEmpty _ = True
 workspacesNew :: WorkspacesConfig -> TaffyIO Gtk.Widget
 workspacesNew cfg = do
   ctx <- ask
+  backendType <- asks backend
+  when (backendType == BackendX11) $
+    void getWindowIconCache
   cont <- liftIO $ Gtk.boxNew Gtk.OrientationHorizontal (fromIntegral $ widgetGap cfg)
   _ <- widgetSetClassGI cont "workspaces"
-  cacheVar <- liftIO $ MV.newMVar (WorkspaceCache M.empty [] [] 0)
+  cacheVar <- liftIO $ MV.newMVar (WorkspaceCache M.empty [] [])
   (chan, snapshotVar) <- autoWorkspaceStateSource cfg
   initialSnapshot <- liftIO $ MV.readMVar snapshotVar
   renderWorkspaces cfg cont cacheVar initialSnapshot
@@ -380,14 +376,11 @@ updateCache ::
   TaffyIO WorkspaceCache
 updateCache cfg cont cacheVar snapshot oldCache = do
   let workspaces = snapshotWorkspaces snapshot
-      forceIconRefresh =
-        snapshotBackend snapshot == WorkspaceBackendEWMH
-          && snapshotRevision snapshot /= cacheLastRevision oldCache
       applyVisibility wsInfo entry =
         if showWorkspaceFn cfg wsInfo
           then liftIO $ Gtk.widgetShow (entryWrapper entry)
           else liftIO $ Gtk.widgetHide (entryWrapper entry)
-  if workspaces == cacheLastWorkspaces oldCache && not forceIconRefresh
+  if workspaces == cacheLastWorkspaces oldCache
     then do
       forM_ (M.elems $ cacheEntries oldCache) $ \entry ->
         applyVisibility (entryLastWorkspace entry) entry
@@ -400,9 +393,7 @@ updateCache cfg cont cacheVar snapshot oldCache = do
               case M.lookup wsKey oldEntries of
                 Just existing
                   | entryLastWorkspace existing == wsInfo ->
-                      if forceIconRefresh
-                        then refreshWorkspaceEntryIcons existing wsInfo
-                        else return existing
+                      return existing
                   | otherwise -> updateWorkspaceEntry existing wsInfo
                 Nothing -> buildWorkspaceEntry cfg cacheVar wsInfo
             return (M.insert wsKey entry cacheAcc, (wsInfo, entry) : entriesAcc)
@@ -429,8 +420,7 @@ updateCache cfg cont cacheVar snapshot oldCache = do
         WorkspaceCache
           { cacheEntries = newEntries,
             cacheOrder = desiredOrder,
-            cacheLastWorkspaces = workspaces,
-            cacheLastRevision = snapshotRevision snapshot
+            cacheLastWorkspaces = workspaces
           }
 
 buildWorkspaceEntry ::
@@ -484,15 +474,6 @@ updateWorkspaceEntry ::
 updateWorkspaceEntry entry wsInfo = do
   liftIO $ writeIORef (entryWorkspaceRef entry) wsInfo
   controllerUpdate (entryController entry) wsInfo
-  return entry {entryLastWorkspace = wsInfo}
-
-refreshWorkspaceEntryIcons ::
-  WorkspaceEntry ->
-  WorkspaceInfo ->
-  TaffyIO WorkspaceEntry
-refreshWorkspaceEntryIcons entry wsInfo = do
-  liftIO $ writeIORef (entryWorkspaceRef entry) wsInfo
-  controllerRefreshIcons (entryController entry) wsInfo
   return entry {entryLastWorkspace = wsInfo}
 
 switchWorkspaceRelative ::

@@ -191,7 +191,7 @@ rawGetWindowProperty ::
 rawGetWindowProperty bits d atom w =
   runMaybeT $ do
     (ptr, count) <- MaybeT $ rawGetWindowPropertyBytes bits d atom w
-    lift $ withForeignPtr ptr $ peekArray count
+    lift $ withForeignPtr ptr (peekArray count) `finally` finalizeForeignPtr ptr
 
 getWindowProperty8 :: Display -> Atom -> Window -> IO (Maybe [CChar])
 getWindowProperty8 = rawGetWindowProperty 8

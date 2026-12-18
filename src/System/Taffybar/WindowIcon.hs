@@ -6,25 +6,32 @@
 module System.Taffybar.WindowIcon where
 
 import qualified Control.Concurrent.MVar as MV
+import Control.Exception (bracket, finally)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Class
 import Control.Monad.Trans.Maybe
 import Control.Monad.Trans.Reader (ask, asks, runReaderT)
 import Data.Bits
+import qualified Data.ByteString.Unsafe as BSU
 import Data.Data (Typeable)
+import Data.GI.Base.ManagedPtr (freeBoxed)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int
 import Data.List
-import qualified Data.Map as M
+import qualified Data.Map.Strict as M
 import Data.Maybe
 import qualified Data.MultiMap as MM
 import Data.Ord
+import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word
+import Foreign.ForeignPtr (finalizeForeignPtr)
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Foreign.Storable
+import qualified GI.GLib as GLib
 import qualified GI.GdkPixbuf.Enums as Gdk
 import qualified GI.GdkPixbuf.Objects.Pixbuf as Gdk
 import qualified GI.Gtk as Gtk
@@ -34,6 +41,11 @@ import System.Taffybar.Context
 import System.Taffybar.Hooks
 import System.Taffybar.Information.EWMHDesktopInfo
 import System.Taffybar.Information.SafeX11 (Event (PropertyEvent))
+import System.Taffybar.Information.Workspaces.Model
+  ( WindowIdentity (X11WindowIdentity),
+    WorkspacesRefreshTarget (RefreshAllWorkspaces, RefreshWindow),
+  )
+import System.Taffybar.Information.Workspaces.Refresh (requestWorkspacesRefresh)
 import System.Taffybar.Information.X11DesktopInfo
 import System.Taffybar.Util
 import System.Taffybar.Widget.Util
@@ -53,6 +65,23 @@ newtype WindowIconCache = WindowIconCache
   }
   deriving (Typeable)
 
+data WindowIconNegativeCache = WindowIconNegativeCache
+  { windowIconMissingKeys :: MV.MVar (Set.Set WindowIconCacheKey),
+    windowIconDesktopEntryVersion :: IORef Word64
+  }
+  deriving (Typeable)
+
+getWindowIconNegativeCache :: TaffyIO WindowIconNegativeCache
+getWindowIconNegativeCache = getStateDefault $ do
+  missingKeys <- liftIO $ MV.newMVar Set.empty
+  initialVersion <- getDesktopEntryCacheVersion
+  versionRef <- liftIO $ newIORef initialVersion
+  return
+    WindowIconNegativeCache
+      { windowIconMissingKeys = missingKeys,
+        windowIconDesktopEntryVersion = versionRef
+      }
+
 getWindowIconCache :: TaffyIO WindowIconCache
 getWindowIconCache = getStateDefault buildWindowIconCache
 
@@ -60,19 +89,29 @@ buildWindowIconCache :: TaffyIO WindowIconCache
 buildWindowIconCache = do
   cacheEntries <- liftIO $ MV.newMVar M.empty
   let cache = WindowIconCache {windowIconCacheEntries = cacheEntries}
+  WindowIconNegativeCache {windowIconMissingKeys = missingKeysVar} <-
+    getWindowIconNegativeCache
   context <- ask
   iconTheme <- liftIO Gtk.iconThemeGetDefault
   _ <- liftIO $ Gtk.onIconThemeChanged iconTheme $ do
     invalidateThemeWindowIconCacheEntries cacheEntries
+    invalidateThemeMissingKeys missingKeysVar
+    void $ runReaderT (requestWorkspacesRefresh RefreshAllWorkspaces) context
     void $ runReaderT refreshTaffyWindows context
   maybeX11Context <- asks x11ContextVar
   forM_ maybeX11Context $
-    const $
+    const $ do
       void $
         subscribeToPropertyEvents [ewmhWMIcon] $ \case
-          PropertyEvent _ _ _ _ windowId' _ _ _ ->
+          PropertyEvent _ _ _ _ windowId' _ _ _ -> do
             liftIO $ invalidateEWMHWindowIconCacheEntriesForWindow cacheEntries windowId'
+            requestWorkspacesRefresh (RefreshWindow (X11WindowIdentity (fromIntegral windowId')))
           _ -> return ()
+      void $
+        subscribeToPropertyEvents [ewmhClientList] $ \_ -> do
+          maybeLiveWindows <- runX11Def Nothing (Just <$> getWindows)
+          forM_ maybeLiveWindows $ \liveWindows ->
+            liftIO $ pruneEWMHWindowIconCacheEntries cacheEntries (Set.fromList liveWindows)
   return cache
 
 getCachedWindowIcon ::
@@ -81,21 +120,51 @@ getCachedWindowIcon ::
   TaffyIO (Maybe Gdk.Pixbuf)
 getCachedWindowIcon cacheKey buildIcon = do
   WindowIconCache {windowIconCacheEntries = entriesVar} <- getWindowIconCache
+  WindowIconNegativeCache
+    { windowIconMissingKeys = missingKeysVar,
+      windowIconDesktopEntryVersion = versionRef
+    } <-
+    getWindowIconNegativeCache
+  when (isDesktopEntryIconCacheKey cacheKey) $ do
+    currentVersion <- getDesktopEntryCacheVersion
+    previousVersion <- liftIO $ readIORef versionRef
+    when (currentVersion /= previousVersion) $ liftIO $ do
+      invalidateDesktopEntryWindowIconCacheEntries entriesVar
+      invalidateDesktopEntryMissingKeys missingKeysVar
+      writeIORef versionRef currentVersion
   cached <- liftIO $ M.lookup cacheKey <$> MV.readMVar entriesVar
   case cached of
     Just icon -> return $ Just icon
     Nothing -> do
-      icon <- buildIcon
-      liftIO $
-        forM_ icon $
-          \resolvedIcon ->
-            MV.modifyMVar_ entriesVar (return . M.insert cacheKey resolvedIcon)
-      return icon
+      isKnownMissing <-
+        if shouldCacheMissing cacheKey
+          then liftIO $ Set.member cacheKey <$> MV.readMVar missingKeysVar
+          else return False
+      if isKnownMissing
+        then return Nothing
+        else do
+          icon <- buildIcon
+          liftIO $ case icon of
+            Just resolvedIcon -> do
+              MV.modifyMVar_ entriesVar (return . M.insert cacheKey resolvedIcon)
+              when (shouldCacheMissing cacheKey) $
+                MV.modifyMVar_ missingKeysVar (return . Set.delete cacheKey)
+            Nothing ->
+              when (shouldCacheMissing cacheKey) $
+                MV.modifyMVar_ missingKeysVar (return . Set.insert cacheKey)
+          return icon
 
 isThemeIconCacheKey :: WindowIconCacheKey -> Bool
 isThemeIconCacheKey (DesktopEntryIconCacheKey _ _) = True
 isThemeIconCacheKey (ClassIconCacheKey _ _) = True
 isThemeIconCacheKey (EWMHIconCacheKey _ _) = False
+
+isDesktopEntryIconCacheKey :: WindowIconCacheKey -> Bool
+isDesktopEntryIconCacheKey (DesktopEntryIconCacheKey _ _) = True
+isDesktopEntryIconCacheKey _ = False
+
+shouldCacheMissing :: WindowIconCacheKey -> Bool
+shouldCacheMissing = isThemeIconCacheKey
 
 invalidateThemeWindowIconCacheEntries ::
   MV.MVar (M.Map WindowIconCacheKey Gdk.Pixbuf) ->
@@ -103,6 +172,27 @@ invalidateThemeWindowIconCacheEntries ::
 invalidateThemeWindowIconCacheEntries entriesVar =
   MV.modifyMVar_ entriesVar $
     return . M.filterWithKey (\k _ -> not (isThemeIconCacheKey k))
+
+invalidateDesktopEntryWindowIconCacheEntries ::
+  MV.MVar (M.Map WindowIconCacheKey Gdk.Pixbuf) ->
+  IO ()
+invalidateDesktopEntryWindowIconCacheEntries entriesVar =
+  MV.modifyMVar_ entriesVar $
+    return . M.filterWithKey (\k _ -> not (isDesktopEntryIconCacheKey k))
+
+invalidateThemeMissingKeys ::
+  MV.MVar (Set.Set WindowIconCacheKey) ->
+  IO ()
+invalidateThemeMissingKeys missingKeysVar =
+  MV.modifyMVar_ missingKeysVar $
+    return . Set.filter (not . isThemeIconCacheKey)
+
+invalidateDesktopEntryMissingKeys ::
+  MV.MVar (Set.Set WindowIconCacheKey) ->
+  IO ()
+invalidateDesktopEntryMissingKeys missingKeysVar =
+  MV.modifyMVar_ missingKeysVar $
+    return . Set.filter (not . isDesktopEntryIconCacheKey)
 
 invalidateEWMHWindowIconCacheEntriesForWindow ::
   MV.MVar (M.Map WindowIconCacheKey Gdk.Pixbuf) ->
@@ -113,6 +203,18 @@ invalidateEWMHWindowIconCacheEntriesForWindow entriesVar changedWindow =
     return . M.filterWithKey keepEntry
   where
     keepEntry (EWMHIconCacheKey _ cachedWindow) _ = cachedWindow /= changedWindow
+    keepEntry _ _ = True
+
+pruneEWMHWindowIconCacheEntries ::
+  MV.MVar (M.Map WindowIconCacheKey Gdk.Pixbuf) ->
+  Set.Set X11Window ->
+  IO ()
+pruneEWMHWindowIconCacheEntries entriesVar liveWindows =
+  MV.modifyMVar_ entriesVar $
+    return . M.filterWithKey keepEntry
+  where
+    keepEntry (EWMHIconCacheKey _ cachedWindow) _ =
+      Set.member cachedWindow liveWindows
     keepEntry _ _ = True
 
 invalidateWindowIconCacheForWindow ::
@@ -161,7 +263,13 @@ selectEWMHIcon imgSize icons = listToMaybe prefIcon
 
 -- | Create a pixbuf from the best matching EWMH icon for the requested size.
 getPixbufFromEWMHIcons :: Int32 -> [EWMHIcon] -> IO (Maybe Gdk.Pixbuf)
-getPixbufFromEWMHIcons size = traverse pixBufFromEWMHIcon . selectEWMHIcon size
+getPixbufFromEWMHIcons size =
+  traverse (pixBufFromEWMHIconAtSize size) . selectEWMHIcon size
+
+pixBufFromEWMHIconAtSize :: Int32 -> EWMHIcon -> IO Gdk.Pixbuf
+pixBufFromEWMHIconAtSize size icon = do
+  pixbuf <- pixBufFromEWMHIcon icon
+  scalePixbufToSizeAndRelease size Gtk.OrientationHorizontal pixbuf
 
 -- | Create a pixbuf from the pixel data in an EWMHIcon.
 pixBufFromEWMHIcon :: EWMHIcon -> IO Gdk.Pixbuf
@@ -169,22 +277,28 @@ pixBufFromEWMHIcon EWMHIcon {ewmhWidth = w, ewmhHeight = h, ewmhPixelsARGB = px}
   let width = fromIntegral w
       height = fromIntegral h
       rowStride = width * 4
-  wPtr <- pixelsARGBToBytesABGR px (w * h)
-  Gdk.pixbufNewFromData
-    wPtr
-    Gdk.ColorspaceRgb
-    True
-    8
-    width
-    height
-    rowStride
-    (Just free)
+      byteCount = w * h * 4
+  bracket (pixelsARGBToBytesABGR px (w * h)) free $ \wPtr -> do
+    rawBytes <- BSU.unsafePackCStringLen (castPtr wPtr, byteCount)
+    gBytes <- GLib.bytesNew (Just rawBytes)
+    Gdk.pixbufNewFromBytes
+      gBytes
+      Gdk.ColorspaceRgb
+      True
+      8
+      width
+      height
+      rowStride
+      `finally` freeBoxed gBytes
 
 -- | Read EWMH icon data from an X11 window and convert it into a pixbuf.
 getIconPixBufFromEWMH :: Int32 -> X11Window -> X11Property (Maybe Gdk.Pixbuf)
 getIconPixBufFromEWMH size x11WindowId = runMaybeT $ do
-  ewmhData <- MaybeT $ getWindowIconsData x11WindowId
-  MaybeT $ lift $ withEWMHIcons ewmhData (getPixbufFromEWMHIcons size)
+  ewmhData@(fptr, _) <- MaybeT $ getWindowIconsData x11WindowId
+  MaybeT $
+    lift $
+      withEWMHIcons ewmhData (getPixbufFromEWMHIcons size)
+        `finally` finalizeForeignPtr fptr
 
 -- | Resolve and cache the EWMH icon for an X11 window.
 getCachedIconPixBufFromEWMH :: Int32 -> X11Window -> TaffyIO (Maybe Gdk.Pixbuf)

@@ -426,6 +426,7 @@ test-suite unit
                , System.Taffybar.Widget.Workspaces.ChannelSpec
                , System.Taffybar.Widget.Workspaces.LayoutSpec
                , System.Taffybar.Widget.WindowsSpec
+               , System.Taffybar.WindowIconSpec
   build-depends: data-default
                , bytestring
                , containers
@@ -435,6 +436,7 @@ test-suite unit
                , JuicyPixels
                , filepath
                , text
+               , gi-gdkpixbuf
                , gi-gtk3
                , gtk-strut
                , haskell-gi-base

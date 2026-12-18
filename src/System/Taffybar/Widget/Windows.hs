@@ -20,7 +20,7 @@ module System.Taffybar.Widget.Windows where
 
 import qualified Control.Concurrent.MVar as MV
 import Control.Concurrent.STM.TChan (TChan)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Class
 import Control.Monad.Trans.Maybe
@@ -32,18 +32,14 @@ import Data.List (find)
 import qualified Data.List as List
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import Data.Word (Word64)
 import qualified GI.GdkPixbuf.Objects.Pixbuf as Gdk
 import qualified GI.Gtk as Gtk
 import qualified GI.Pango as Pango
 import qualified Graphics.UI.GIGtkScalingImage as Scaling
 import System.Taffybar.Context
-import System.Taffybar.Information.EWMHDesktopInfo
-  ( ewmhWMIcon,
-  )
 import System.Taffybar.Information.Workspaces.EWMH
-  ( defaultEWMHWorkspaceProviderConfig,
-    getEWMHWorkspaceStateChanAndVarWith,
-    workspaceUpdateEvents,
+  ( getEWMHWorkspaceStateChanAndVar,
   )
 import System.Taffybar.Information.Workspaces.Hyprland
   ( getHyprlandWorkspaceStateChanAndVar,
@@ -58,6 +54,7 @@ import System.Taffybar.Util
 import System.Taffybar.Widget.Generic.ChannelWidget (channelWidgetNew)
 import System.Taffybar.Widget.Generic.ScalingImage (scalingImage)
 import System.Taffybar.Widget.Util (widgetSetClassGI)
+import System.Taffybar.WindowIcon (getWindowIconCache)
 
 -- | Behavior configuration for the windows menu widget.
 data WindowsConfig = WindowsConfig
@@ -79,13 +76,7 @@ data WindowsConfig = WindowsConfig
 defaultChannelEWMHWorkspaceStateSource ::
   TaffyIO (TChan WorkspaceSnapshot, MV.MVar WorkspaceSnapshot)
 defaultChannelEWMHWorkspaceStateSource =
-  getEWMHWorkspaceStateChanAndVarWith providerConfig
-  where
-    providerConfig =
-      defaultEWMHWorkspaceProviderConfig
-        { workspaceUpdateEvents =
-            ewmhWMIcon : workspaceUpdateEvents defaultEWMHWorkspaceProviderConfig
-        }
+  getEWMHWorkspaceStateChanAndVar
 
 autoWindowStateSource :: TaffyIO (TChan WorkspaceSnapshot, MV.MVar WorkspaceSnapshot)
 autoWindowStateSource = do
@@ -134,11 +125,17 @@ instance Default WindowsConfig where
 -- | Create a new channel-driven backend-agnostic windows widget.
 windowsNew :: WindowsConfig -> TaffyIO Gtk.Widget
 windowsNew config = do
+  backendType <- asks backend
+  when (backendType == BackendX11) $
+    void getWindowIconCache
   hbox <- lift $ Gtk.boxNew Gtk.OrientationHorizontal 0
   menu <- lift Gtk.menuNew
   (stateChan, stateVar) <- autoWindowStateSource
   initialSnapshot <- liftIO $ MV.readMVar stateVar
   activeWindowRef <- liftIO $ newIORef $ getActiveWindow initialSnapshot
+  lastActiveIconKeyRef <- liftIO $ newIORef Nothing
+  latestSnapshotRef <- liftIO $ newIORef initialSnapshot
+  menuDirtyRef <- liftIO $ newIORef True
 
   refreshIcon <- case getActiveWindowIconPixbuf config of
     Just getIcon -> do
@@ -150,18 +147,41 @@ windowsNew config = do
   (setLabelTitle, label) <- buildWindowsLabel config
   Gtk.boxPackStart hbox label True True 0
 
-  let refreshFromSnapshot snapshot = do
-        let activeWindow = getActiveWindow snapshot
-        liftIO $ writeIORef activeWindowRef activeWindow
-        labelText <- getActiveLabel config activeWindow
-        lift $ setLabelTitle labelText
-        lift refreshIcon
+  let rebuildMenu snapshot = do
         lift $ clearMenu menu
         fillMenu config snapshot menu
+        liftIO $ writeIORef menuDirtyRef False
+
+      refreshFromSnapshot snapshot = do
+        let activeWindow = getActiveWindow snapshot
+            activeIconKey = activeWindowIconPixbufKey <$> activeWindow
+        liftIO $ writeIORef activeWindowRef activeWindow
+        liftIO $ writeIORef latestSnapshotRef snapshot
+        liftIO $ writeIORef menuDirtyRef True
+        labelText <- getActiveLabel config activeWindow
+        lift $ setLabelTitle labelText
+        previousActiveIconKey <- liftIO $ readIORef lastActiveIconKeyRef
+        when (previousActiveIconKey /= Just activeIconKey) $ do
+          liftIO $ writeIORef lastActiveIconKeyRef (Just activeIconKey)
+          lift refreshIcon
+        menuVisible <- liftIO $ Gtk.widgetGetVisible menu
+        when menuVisible $ rebuildMenu snapshot
 
   void $ refreshFromSnapshot initialSnapshot
 
   ctx <- ask
+  _ <-
+    liftIO $
+      Gtk.onWidgetShow menu $ do
+        dirty <- readIORef menuDirtyRef
+        when dirty $ do
+          latestSnapshot <- readIORef latestSnapshotRef
+          runReaderT (rebuildMenu latestSnapshot) ctx
+  _ <-
+    liftIO $
+      Gtk.onWidgetHide menu $ do
+        clearMenu menu
+        writeIORef menuDirtyRef True
   _ <-
     liftIO $
       Gtk.onWidgetRealize hbox $ do
@@ -260,6 +280,14 @@ buildMenuIcon context getIcon windowInfo = do
 
 windowsMenuIconSize :: Int32
 windowsMenuIconSize = 16
+
+activeWindowIconPixbufKey :: WindowInfo -> (WindowIdentity, Word64, [T.Text], T.Text)
+activeWindowIconPixbufKey windowInfo =
+  ( windowIdentity windowInfo,
+    windowUpdateRevision windowInfo,
+    windowClassHints windowInfo,
+    windowTitle windowInfo
+  )
 
 getWindows :: WorkspaceSnapshot -> [WindowInfo]
 getWindows snapshot = orderedBuilder []

@@ -289,25 +289,32 @@ withEWMHIcons (fptr, size) action =
 -- XXX: This function should not be made public, because its return value contains
 -- (sub)pointers whose allocation we do not control.
 parseIcons :: Int -> Ptr PixelsWordType -> IO [EWMHIcon]
-parseIcons 0 _ = return []
+parseIcons totalSize _ | totalSize < 2 = return []
 parseIcons totalSize arr = do
   iwidth <- fromIntegral <$> peek arr
   iheight <- fromIntegral <$> peekElemOff arr 1
-  let pixelsPtr = advancePtr arr 2
-      thisSize = iwidth * iheight
-      newArr = advancePtr pixelsPtr thisSize
-      thisIcon =
-        EWMHIcon
-          { ewmhWidth = iwidth,
-            ewmhHeight = iheight,
-            ewmhPixelsARGB = pixelsPtr
-          }
-      getRes newSize
-        | newSize < 0 =
-            logHere ERROR "Attempt to recurse on negative value in parseIcons"
-              >> return []
-        | otherwise = (thisIcon :) <$> parseIcons newSize newArr
-  getRes $ totalSize - fromIntegral (thisSize + 2)
+  if iwidth <= 0 || iheight <= 0
+    then
+      logHere ERROR "Invalid non-positive icon dimensions in parseIcons"
+        >> return []
+    else do
+      let pixelsPtr = advancePtr arr 2
+          thisSizeInteger = toInteger iwidth * toInteger iheight
+          remainingInteger = toInteger totalSize - 2 - thisSizeInteger
+      if remainingInteger < 0
+        then
+          logHere ERROR "Attempt to recurse on negative value in parseIcons"
+            >> return []
+        else do
+          let thisSize = fromInteger thisSizeInteger
+              newArr = advancePtr pixelsPtr thisSize
+              thisIcon =
+                EWMHIcon
+                  { ewmhWidth = iwidth,
+                    ewmhHeight = iheight,
+                    ewmhPixelsARGB = pixelsPtr
+                  }
+          (thisIcon :) <$> parseIcons (fromInteger remainingInteger) newArr
 
 -- | Get the window that currently has focus if such a window exists.
 getActiveWindow :: X11Property (Maybe X11Window)

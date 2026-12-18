@@ -20,6 +20,7 @@ module System.Taffybar.Widget.Util where
 
 import Control.Concurrent (ThreadId, forkIO, killThread)
 import qualified Control.Concurrent.MVar as MV
+import Control.Exception (finally)
 import Control.Exception.Enclosed (catchAny)
 import Control.Monad
 import Control.Monad.IO.Class
@@ -28,6 +29,7 @@ import Data.Bifunctor (first)
 import Data.Functor (($>))
 import Data.GI.Base.Overloading (IsDescendantOf)
 import Data.Int
+import Data.Maybe (isNothing)
 import qualified Data.Text as T
 import qualified GI.Gdk as D
 import qualified GI.GdkPixbuf.Objects.Pixbuf as GI
@@ -37,7 +39,7 @@ import Graphics.UI.GIGtkScalingImage (scalePixbufToSize)
 import Paths_taffybar (getDataDir)
 import System.Environment.XDG.DesktopEntry
 import System.FilePath.Posix
-import System.Log.Logger (Priority (..))
+import System.Log.Logger (Priority (..), logM)
 import System.Taffybar.Util
 import Text.Printf
 
@@ -137,7 +139,36 @@ scaledPixbufGetter ::
   (Int32 -> a -> m (Maybe GI.Pixbuf))
 scaledPixbufGetter getter size windowData =
   getter size windowData
-    >>= traverse (liftIO . scalePixbufToSize size Gtk.OrientationHorizontal)
+    >>= traverse (liftIO . scalePixbufIfNeeded size Gtk.OrientationHorizontal)
+
+-- | Scale a pixbuf to @size@ along the perpendicular axis only if it does not
+-- already match that dimension.
+scalePixbufIfNeeded :: Int32 -> Gtk.Orientation -> GI.Pixbuf -> IO GI.Pixbuf
+scalePixbufIfNeeded size orientation pixbuf
+  | size <= 0 = pure pixbuf
+  | otherwise = do
+      width <- GI.pixbufGetWidth pixbuf
+      height <- GI.pixbufGetHeight pixbuf
+      let alreadySized = case orientation of
+            Gtk.OrientationHorizontal -> height == size
+            _ -> width == size
+      if alreadySized
+        then pure pixbuf
+        else scalePixbufToSize size orientation pixbuf
+
+-- | Scale an exclusively owned pixbuf to @size@ and immediately release the
+-- temporary unscaled pixbuf if a new scaled pixbuf was allocated.
+scalePixbufToSizeAndRelease :: Int32 -> Gtk.Orientation -> GI.Pixbuf -> IO GI.Pixbuf
+scalePixbufToSizeAndRelease size orientation pixbuf
+  | size <= 0 = pure pixbuf
+  | otherwise = do
+      scaled <- scalePixbufIfNeeded size orientation pixbuf
+      samePtr <-
+        withManagedPtr pixbuf $ \p1 ->
+          withManagedPtr scaled $ \p2 ->
+            pure (p1 == p2)
+      unless samePtr $ releaseObject pixbuf
+      pure scaled
 
 -- | Catch exceptions from a pixbuf getter and log them.
 handlePixbufGetterException ::
@@ -309,19 +340,38 @@ getImageForMaybeIconName mIconName size =
 getImageForIconName :: T.Text -> Int32 -> IO (Maybe GI.Pixbuf)
 getImageForIconName iconName size
   | isAbsolute iconPath =
-      getPixbufFromFilePath iconPath
-        >>= traverse (scalePixbufToSize size Gtk.OrientationHorizontal)
+      if size > 0
+        then getPixbufFromFilePathAtScale size iconPath
+        else getPixbufFromFilePath iconPath
   | otherwise = loadPixbufByName size iconName
   where
     iconPath = T.unpack iconName
+
+-- | Load a pixbuf from file already scaled to @size@ height and emit a warning
+-- log on failure.
+getPixbufFromFilePathAtScale :: Int32 -> FilePath -> IO (Maybe GI.Pixbuf)
+getPixbufFromFilePathAtScale size filepath = do
+  result <-
+    fmap join . catchGErrorsAsNothing $
+      PB.pixbufNewFromFileAtScale filepath (-1) size True
+  when (isNothing result) $
+    logM "System.Taffybar.WindowIcon" WARNING $
+      printf "Failed to load icon from filepath %s" filepath
+  return result
 
 -- | Load an icon pixbuf from the current icon theme by symbolic name.
 loadPixbufByName :: Int32 -> T.Text -> IO (Maybe GI.Pixbuf)
 loadPixbufByName size name = do
   iconTheme <- Gtk.iconThemeGetDefault
   -- iconThemeHasIcon ignores unthemed icons (e.g. share/pixmaps); lookup does not.
-  Gtk.iconThemeLookupIcon iconTheme name size themeLoadFlags
-    >>= fmap join . traverse (catchGErrorsAsNothing . Gtk.iconInfoLoadIcon)
+  mInfo <- Gtk.iconThemeLookupIcon iconTheme name size themeLoadFlags
+  case mInfo of
+    Nothing -> return Nothing
+    Just iconInfo -> do
+      mPixbuf <-
+        catchGErrorsAsNothing (Gtk.iconInfoLoadIcon iconInfo)
+          `finally` releaseObject iconInfo
+      traverse (scalePixbufToSizeAndRelease size Gtk.OrientationHorizontal) mPixbuf
 
 -- | Center a widget in both axes.
 alignCenter :: (Gtk.IsWidget o, MonadIO m) => o -> m ()
