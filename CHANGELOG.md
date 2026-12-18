@@ -2,6 +2,20 @@
 
 ## Fixes
 
+* Fix severe window-icon memory growth on X11 when desktop-entry or theme icon
+  lookups fail and fall back to EWMH icons (#709):
+  * Eagerly release raw X11 property buffers (`XFree`), `GtkIconInfo` objects,
+    and temporary full-resolution pixbufs instead of leaving large off-heap C
+    allocations waiting for GHC garbage collection (especially under `-I0`).
+  * Scale EWMH, desktop-entry file, and unthemed pixmap icons down to the
+    requested icon size before caching, and build EWMH pixbufs via `GBytes`
+    instead of leaking destroy-callback `FunPtr`s.
+  * Cache missing desktop-entry and icon-theme lookups (invalidated on icon
+    theme or desktop-entry cache updates) while keeping EWMH lookups
+    positive-only, and prune EWMH cache entries for closed windows.
+  * Refresh only the affected window when `_NET_WM_ICON` changes instead of
+    forcing every workspace icon to refresh on every X11 event, and populate
+    the `Windows` widget popup menu lazily on show.
 * Support Hyprland 0.57, which identifies workspaces by `address` and only
   reports `id` for numbered workspaces. A single named workspace previously
   failed to decode and emptied the workspaces widget (#705).
