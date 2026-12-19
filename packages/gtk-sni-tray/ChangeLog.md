@@ -1,5 +1,15 @@
 # Changelog for gtk-sni-tray
 
+## 0.2.1.6 - 2026-12-18
+
+- Eagerly release temporary `GBytes`, `GtkIconInfo`, intermediate unscaled
+  `GdkPixbuf`s, and overlay `GdkPixbuf`s during tray icon loading and scaling.
+- Load file-based tray icons at target scale, use `iconThemeLookupIcon` so
+  unthemed `share/pixmaps` icons resolve cleanly, and skip redundant
+  `pixbufCopy` when no overlay is present.
+- Explicitly destroy removed tray item widgets on `ItemRemoved`.
+- Require `gtk-scaling-image >= 0.1.0.2` and `gtk-strut >= 0.1.4.2`.
+
 ## 0.2.1.5 - 2026-11-14
 
 * Allow haskell-gi 0.27 (Stackage issue #8171).

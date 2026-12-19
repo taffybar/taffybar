@@ -1,3 +1,24 @@
+# 7.4.6
+
+## Fixes & Performance
+
+* Fix workspace and tray icons occasionally disappearing on rapid workspace
+  switches until a sibling widget (such as the clock) triggers a relayout
+  (#709). Requires `gtk-scaling-image >= 0.1.0.2`, which avoids clobbering
+  size requests to 1px before initial layout and defers `size-allocate`
+  size-request updates to a GLib idle callback.
+* Eagerly release `GtkIconInfo` objects and skip redundant icon reloads when
+  the icon name is unchanged in the Battery and NetworkManager widgets.
+* Fix `Graph` `MVar` history accumulation space leak and remove a redundant
+  `drawBorder` pass on every graph redraw; keep `VerticalBar` state strict
+  and avoid per-frame `MVar` writes once bootstrapped.
+* Require refreshed companion packages with off-heap memory and performance
+  fixes:
+  * `gtk-scaling-image >= 0.1.0.2` (disappearing icon fix and eager pixbuf release)
+  * `gtk-strut >= 0.1.4.2` (free temporary strut C array in `setStrut`)
+  * `xdg-desktop-entry >= 0.1.1.8` (deduplicated directory scan, faster `Text` parsing, strict indexing)
+  * `gtk-sni-tray >= 0.2.1.6` (eager `GBytes`/`GtkIconInfo`/`GdkPixbuf` release, scaled file loading, widget destruction on removal)
+
 # 7.4.5
 
 ## Fixes

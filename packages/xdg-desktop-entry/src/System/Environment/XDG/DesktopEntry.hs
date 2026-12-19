@@ -44,10 +44,11 @@ import qualified Data.ByteString as BS
 import Data.Char
 import Data.Either
 import Data.Either.Combinators
-import Data.List
+import qualified Data.Foldable as Foldable
+import Data.List (isSuffixOf)
 import Data.Maybe
 import qualified Data.MultiMap as MM
-import Data.Text (unpack)
+import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8With)
 import Data.Text.Encoding.Error (lenientDecode)
 import Safe
@@ -216,9 +217,9 @@ listDesktopEntries extension dir = do
   ex <- doesDirectoryExist normalizedDir
   if ex
     then do
-      files <- map (normalizedDir </>) <$> listDirectory dir
+      files <- map (normalizedDir </>) <$> listDirectory normalizedDir
       entries <-
-        nub . rights
+        rights
           <$> mapM readDesktopEntry (filter (extension `isSuffixOf`) files)
       subDirs <- filterM doesDirectoryExist files
       subEntries <- concat <$> mapM (listDesktopEntries extension) subDirs
@@ -244,20 +245,23 @@ getDirectoryEntryDefault entry =
 -- | Get all instances of 'DesktopEntry' for all desktop entry files that can be
 -- found by looking in the directories specified by the XDG specification.
 getDirectoryEntriesDefault :: IO [DesktopEntry]
-getDirectoryEntriesDefault =
-  getXDGDataDirs >>= foldM addDesktopEntries [] . fmap (</> "applications")
+getDirectoryEntriesDefault = do
+  appDirs <- dedupePreserveOrder . map (normalise . (</> "applications")) <$> getXDGDataDirs
+  concat <$> mapM (listDesktopEntries "desktop") appDirs
+
+dedupePreserveOrder :: (Eq a) => [a] -> [a]
+dedupePreserveOrder = go []
   where
-    addDesktopEntries soFar directory =
-      (soFar ++) <$> listDesktopEntries "desktop" directory
+    go _ [] = []
+    go seen (x : xs)
+      | x `elem` seen = go seen xs
+      | otherwise = x : go (x : seen) xs
 
 -- | Read a desktop entry from a file.
 readDesktopEntry :: FilePath -> IO (Either String DesktopEntry)
 readDesktopEntry filePath = runExceptT $ do
-  contents <- liftIO $ unpack . decodeUtf8With lenientDecode <$> BS.readFile filePath
-  groups <- except $ parseDesktopEntryGroups contents
-  result <-
-    maybe (throwE "Section [Desktop Entry] not found") pure $
-      lookup "Desktop Entry" groups
+  contents <- liftIO $ decodeUtf8With lenientDecode <$> BS.readFile filePath
+  result <- except $ parseDesktopEntrySection contents
   return
     DesktopEntry
       { deType = fromMaybe Application $ lookup "Type" result >>= readMaybe,
@@ -265,34 +269,43 @@ readDesktopEntry filePath = runExceptT $ do
         deAttributes = result
       }
 
--- | Parse the groups of a desktop entry file into association lists, in file
--- order. Keys keep their locale suffix (e.g. @Name[de]@), whitespace around
--- @=@ is ignored, and blank and @#@ comment lines are skipped.
-parseDesktopEntryGroups :: String -> Either String [(String, [(String, String)])]
-parseDesktopEntryGroups = go Nothing [] . zip [1 :: Int ..] . lines
+-- | Parse only the @[Desktop Entry]@ group while still validating the syntax
+-- of the entire file, avoiding unpacking attributes from other groups.
+parseDesktopEntrySection :: T.Text -> Either String [(String, String)]
+parseDesktopEntrySection = go False False Nothing . zip [1 :: Int ..] . T.lines
   where
-    go current done [] = Right $ reverse $ finish current done
-    go current done ((lineNo, rawLine) : rest)
-      | null line || "#" `isPrefixOf` line = go current done rest
-      | "[" `isPrefixOf` line && "]" `isSuffixOf` line =
-          go (Just (takeWhile (/= ']') $ drop 1 line, [])) (finish current done) rest
-      | otherwise =
-          case break (== '=') line of
-            (rawKey, '=' : rawValue)
-              | not (null key) ->
-                  case current of
-                    Nothing ->
-                      Left $ printf "line %d: entry before any group header" lineNo
-                    Just (name, entries) ->
-                      go (Just (name, (key, trim rawValue) : entries)) done rest
-              where
-                key = trim rawKey
-            _ -> Left $ printf "line %d: expected a group header or key=value" lineNo
-      where
-        line = trim rawLine
-    finish Nothing done = done
-    finish (Just (name, entries)) done = (name, reverse entries) : done
-    trim = dropWhileEnd isSpace . dropWhile isSpace
+    desktopEntryHeader = T.pack "Desktop Entry"
+    go _ _ (Just entries) [] = Right (reverse entries)
+    go _ _ Nothing [] = Left "Section [Desktop Entry] not found"
+    go inAnyGroup inDesktopEntry found ((lineNo, rawLine) : rest) =
+      let line = T.strip rawLine
+       in if T.null line || T.isPrefixOf (T.pack "#") line
+            then go inAnyGroup inDesktopEntry found rest
+            else
+              if T.isPrefixOf (T.pack "[") line && T.isSuffixOf (T.pack "]") line
+                then
+                  let groupName = T.takeWhile (/= ']') (T.drop 1 line)
+                      isDesktop = groupName == desktopEntryHeader
+                      found' =
+                        case found of
+                          Nothing | isDesktop -> Just []
+                          _ -> found
+                   in go True (isDesktop && isNothing found) found' rest
+                else
+                  let (rawKey, restVal) = T.breakOn (T.pack "=") line
+                      key = T.strip rawKey
+                   in case T.stripPrefix (T.pack "=") restVal of
+                        Just rawValue
+                          | not (T.null key) ->
+                              if not inAnyGroup
+                                then Left $ printf "line %d: entry before any group header" lineNo
+                                else
+                                  let found' =
+                                        if inDesktopEntry
+                                          then fmap ((T.unpack key, T.unpack (T.strip rawValue)) :) found
+                                          else found
+                                   in go True inDesktopEntry found' rest
+                        _ -> Left $ printf "line %d: expected a group header or key=value" lineNo
 
 -- | Construct a 'MM.Multimap' where each 'DesktopEntry' in the provided
 -- foldable is indexed by the keys returned from the provided indexing function.
@@ -301,10 +314,10 @@ indexDesktopEntriesBy ::
   (DesktopEntry -> [String]) ->
   t DesktopEntry ->
   MM.MultiMap String DesktopEntry
-indexDesktopEntriesBy getIndices = foldl insertByIndices MM.empty
+indexDesktopEntriesBy getIndices = Foldable.foldl' insertByIndices MM.empty
   where
     insertByIndices entriesMap entry =
-      foldl insertForKey entriesMap $ getIndices entry
+      Foldable.foldl' insertForKey entriesMap $ getIndices entry
       where
         insertForKey innerMap key = MM.insert key entry innerMap
 

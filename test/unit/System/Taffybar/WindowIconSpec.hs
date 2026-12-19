@@ -2,8 +2,9 @@
 
 module System.Taffybar.WindowIconSpec (spec, gtkSpec) where
 
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar qualified as MV
-import Control.Monad (void)
+import Control.Monad (replicateM_, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Trans.Reader (runReaderT)
 import Data.ByteString.Lazy.Char8 qualified as BL
@@ -13,7 +14,10 @@ import Data.Set qualified as Set
 import Data.Word (Word64)
 import Foreign.ForeignPtr (newForeignPtr_)
 import Foreign.Marshal.Array (withArray)
+import GI.Gdk qualified as Gdk
 import GI.GdkPixbuf.Objects.Pixbuf qualified as Gdk
+import GI.Gtk qualified as Gtk
+import Graphics.UI.GIGtkScalingImage (autoFillImage)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode (..))
 import System.Process.Typed (proc, readProcess)
@@ -149,3 +153,44 @@ gtkSpec = sequential $ describe "WindowIcon" $ do
       fptr <- newForeignPtr_ ptr
       icons <- withEWMHIcons (fptr, length malformed) pure
       icons `shouldBe` []
+
+  it "keeps autoFillImage allocated at full size across initial show and hide/show cycles" $ do
+    win <- Gtk.windowNew Gtk.WindowTypeToplevel
+    Gtk.windowSetDefaultSize win 400 32
+    box <- Gtk.boxNew Gtk.OrientationHorizontal 0
+    wsBox <- Gtk.boxNew Gtk.OrientationHorizontal 0
+    ebox <- Gtk.eventBoxNew
+    da <- Gtk.drawingAreaNew
+    pb <- pixBufFromColor 24 0xff0000ff
+    refresh <- autoFillImage da (\_ -> pure (Just pb)) Gtk.OrientationHorizontal
+    Gtk.widgetSetSizeRequest da 16 16
+    Gtk.containerAdd ebox da
+    Gtk.containerAdd wsBox ebox
+    Gtk.containerAdd box wsBox
+    Gtk.containerAdd win box
+    Gtk.widgetShowAll win
+    let pump = do
+          hasPending <- Gtk.eventsPending
+          when hasPending $ do
+            _ <- Gtk.mainIterationDo False
+            pump
+        pumpTicks = replicateM_ 5 (pump >> threadDelay 20000 >> pump)
+    pumpTicks
+    alloc1 <- Gtk.widgetGetAllocation da
+    Gdk.getRectangleWidth alloc1 `shouldReturn` 32
+    Gdk.getRectangleHeight alloc1 `shouldReturn` 32
+
+    Gtk.widgetHide wsBox
+    pumpTicks
+    styleCtx <- Gtk.widgetGetStyleContext wsBox
+    Gtk.styleContextAddClass styleCtx "hidden"
+    refresh
+    pumpTicks
+    Gtk.styleContextRemoveClass styleCtx "hidden"
+    Gtk.styleContextAddClass styleCtx "active"
+    Gtk.widgetShow wsBox
+    pumpTicks
+    alloc2 <- Gtk.widgetGetAllocation da
+    Gdk.getRectangleWidth alloc2 `shouldReturn` 32
+    Gdk.getRectangleHeight alloc2 `shouldReturn` 32
+    Gtk.widgetDestroy win

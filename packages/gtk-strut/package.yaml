@@ -1,5 +1,5 @@
 name:                gtk-strut
-version:             0.1.4.0
+version:             0.1.4.2
 github:              "taffybar/gtk-strut"
 license:             BSD3
 author:              "Ivan Malison"
@@ -17,12 +17,12 @@ description:         Please see the README on Github at <https://github.com/taff
 
 dependencies:
 - base >= 4.7 && < 5
-- data-default
-- gi-gdk3
-- gi-gtk3
-- hslogger
-- text
-- transformers
+- data-default >= 0.7 && < 0.9
+- gi-gdk3 >= 3.0 && < 3.1
+- gi-gtk3 >= 3.0 && < 3.1
+- hslogger >= 1.2 && < 1.4
+- text >= 1.2 && < 2.2
+- transformers >= 0.4 && < 0.7
 
 library:
   source-dirs: src

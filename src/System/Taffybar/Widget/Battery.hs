@@ -30,6 +30,7 @@ module System.Taffybar.Widget.Battery
   )
 where
 
+import Control.Exception (finally)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Reader
@@ -207,13 +208,24 @@ batteryIconNew = do
   ctx <- ask
   defaultTheme <- liftIO iconThemeGetDefault
   imageWidgetRef <- liftIO $ newIORef (error "imageWidget not initialised")
+  lastIconNameRef <- liftIO $ newIORef (Nothing :: Maybe String)
   let setIconForSize size = do
         iw <- readIORef imageWidgetRef
         styleCtx <- widgetGetStyleContext iw
         name <- T.pack . batteryIconName <$> runReaderT getDisplayBatteryInfo ctx
-        iconThemeLookupIcon defaultTheme name size themeLoadFlags
-          >>= traverse (\info -> fst <$> iconInfoLoadSymbolicForContext info styleCtx)
+        mInfo <- iconThemeLookupIcon defaultTheme name size themeLoadFlags
+        case mInfo of
+          Nothing -> pure Nothing
+          Just info ->
+            (Just . fst <$> iconInfoLoadSymbolicForContext info styleCtx)
+              `finally` releaseObject info
   (imageWidget, updateImage) <- scalingImage setIconForSize OrientationHorizontal
   liftIO $ do
     writeIORef imageWidgetRef imageWidget
-    toWidget =<< channelWidgetNew imageWidget chan (const $ postGUIASync updateImage)
+    let onUpdate info = do
+          let iconName = batteryIconName info
+          prev <- readIORef lastIconNameRef
+          when (prev /= Just iconName) $ do
+            writeIORef lastIconNameRef (Just iconName)
+            postGUIASync updateImage
+    toWidget =<< channelWidgetNew imageWidget chan onUpdate

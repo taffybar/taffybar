@@ -117,16 +117,18 @@ instance Default GraphConfig where
 -- should be as many values in the list as there are data sets.
 graphAddSample :: GraphHandle -> [Double] -> IO ()
 graphAddSample (GH mv) rawData = do
-  s <- readMVar mv
-  let drawArea = graphCanvas s
-      histSize = graphHistorySize (graphConfig s)
-      histsAndNewVals = zip pcts (graphHistory s)
-      newHists = case graphHistory s of
-        [] -> map S.singleton pcts
-        _ -> map (\(p, h) -> S.take histSize $ p <| h) histsAndNewVals
-  when (graphIsBootstrapped s) $ do
-    modifyMVar_ mv (\s' -> return s' {graphHistory = newHists})
-    postGUIASync $ Gtk.widgetQueueDraw drawArea
+  mDrawArea <- modifyMVar mv $ \s ->
+    if not (graphIsBootstrapped s)
+      then return (s, Nothing)
+      else do
+        let histSize = graphHistorySize (graphConfig s)
+            newHists = case graphHistory s of
+              [] -> map S.singleton pcts
+              existing -> zipWith (\p h -> S.take histSize $ p <| h) pcts existing
+        -- Force spine and elements so old samples/thunks are not retained in the MVar.
+        mapM_ (mapM_ (`seq` pure ())) newHists
+        return (s {graphHistory = newHists}, Just (graphCanvas s))
+  mapM_ (postGUIASync . Gtk.widgetQueueDraw) mDrawArea
   where
     pcts = map (clamp 0 1) rawData
 
@@ -252,21 +254,15 @@ renderGraph hists dataColors cfg styleContext w h xStep = do
       dataColors
       (graphDataStyles cfg)
 
-drawBorder :: MVar GraphState -> Gtk.DrawingArea -> C.Render ()
-drawBorder mv drawArea = do
-  (w, h) <- widgetGetAllocatedSize drawArea
-  s <- liftIO $ readMVar mv
-  let cfg = graphConfig s
-  styleContext <- C.liftIO $ Gtk.widgetGetStyleContext drawArea
-  renderFrameAndBackground cfg (Just styleContext) w h
-  liftIO $ modifyMVar_ mv (\s' -> return s' {graphIsBootstrapped = True})
-  return ()
-
 drawGraph :: MVar GraphState -> Gtk.DrawingArea -> C.Render ()
 drawGraph mv drawArea = do
   (w, h) <- widgetGetAllocatedSize drawArea
-  drawBorder mv drawArea
-  s <- liftIO $ readMVar mv
+  s <- liftIO $ modifyMVar mv $ \s' ->
+    if graphIsBootstrapped s'
+      then return (s', s')
+      else
+        let bootstrapped = s' {graphIsBootstrapped = True}
+         in return (bootstrapped, bootstrapped)
   let hist = graphHistory s
       cfg = graphConfig s
       histSize = graphHistorySize cfg

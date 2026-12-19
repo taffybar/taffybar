@@ -5,7 +5,7 @@ cabal-version: 1.12
 -- see: https://github.com/sol/hpack
 
 name:           gtk-strut
-version:        0.1.4.1
+version:        0.1.4.2
 synopsis:       Library for creating strut windows with gi-gtk
 description:    Please see the README on Github at <https://github.com/taffybar/gtk-strut#readme>
 category:       System

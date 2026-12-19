@@ -3,9 +3,11 @@
 
 module Graphics.UI.EWMHStrut where
 
+import Control.Exception (bracket)
 import Control.Monad.IO.Class
 import Data.Int
 import Foreign.C.Types
+import Foreign.Marshal.Alloc (free)
 import Foreign.Marshal.Array
 import Foreign.Ptr
 import Foreign.Storable
@@ -126,8 +128,8 @@ propertyChange window property type_ format mode data_ nelements = liftIO $ do
   return ()
 
 setStrut :: (MonadIO m) => (Gdk.IsWindow w) => w -> EWMHStrutSettings -> m ()
-setStrut w settings = do
+setStrut w settings = liftIO $ do
   strutAtom <- Gdk.atomIntern "_NET_WM_STRUT_PARTIAL" False
   cardinalAtom <- Gdk.atomIntern "CARDINAL" False
-  settingsArray <- castPtr <$> strutSettingsToPtr settings
-  propertyChange w strutAtom cardinalAtom 32 Gdk.PropModeReplace settingsArray 12
+  bracket (strutSettingsToPtr settings) free $ \settingsArray ->
+    propertyChange w strutAtom cardinalAtom 32 Gdk.PropModeReplace (castPtr settingsArray) 12

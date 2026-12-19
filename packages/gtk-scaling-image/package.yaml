@@ -1,5 +1,5 @@
 name:                gtk-scaling-image
-version:             0.1.0.0
+version:             0.1.0.2
 github:              "taffybar/gtk-scaling-image"
 license:             BSD3
 author:              "Ivan Malison"
@@ -21,7 +21,9 @@ dependencies:
 - gi-cairo-render >= 0.1 && < 0.2
 - gi-gdk3 >= 3.0 && < 3.1
 - gi-gdkpixbuf >= 2.0.16 && < 2.1
+- gi-glib >= 2.0 && < 2.1
 - gi-gtk3 >= 3.0 && < 3.1
+- haskell-gi-base >= 0.24 && < 0.27
 - hslogger >= 1.2 && < 1.4
 
 library:

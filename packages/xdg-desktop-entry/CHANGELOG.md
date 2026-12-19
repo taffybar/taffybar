@@ -1,5 +1,13 @@
 # Revision history for xdg-desktop-entry
 
+## 0.1.1.8 -- 2026-12-18
+
+* Deduplicate normalized XDG application directories before scanning and avoid
+  quadratic `nub`/list-append work when listing desktop entries.
+* Parse `[Desktop Entry]` attributes directly from `Text` while skipping
+  unpacking of `[Desktop Action ...]` sections.
+* Use strict `foldl'` when indexing desktop entries in `indexDesktopEntriesBy`.
+
 ## 0.1.1.7 -- 2026-09-30
 
 * Parse quoted and escaped `Exec` arguments before expanding desktop-entry

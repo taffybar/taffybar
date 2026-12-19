@@ -21,9 +21,12 @@ import Control.Applicative ((<|>))
 import qualified Control.Concurrent.MVar as MV
 import Control.Monad
 import Control.Monad.IO.Class
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Int
+import Data.Maybe (isNothing)
 import qualified GI.Cairo.Render as C
 import GI.Cairo.Render.Connector (renderWithContext)
+import qualified GI.GLib as GLib
 import qualified GI.Gdk as Gdk
 import qualified GI.GdkPixbuf.Enums as GdkPixbuf
 import GI.GdkPixbuf.Objects.Pixbuf as Gdk
@@ -211,6 +214,16 @@ fitPixbufToBox scaleFactor insets allocW allocH pixbuf = do
   scaledM <- Gdk.pixbufScaleSimple pixbuf drawWDev drawHDev GdkPixbuf.InterpTypeBilinear
   pure (contentW, contentH, offsetX, offsetY, scaledM)
 
+releaseReplacedScaledPixbuf :: Maybe Gdk.Pixbuf -> Maybe Gdk.Pixbuf -> IO ()
+releaseReplacedScaledPixbuf Nothing _ = pure ()
+releaseReplacedScaledPixbuf (Just oldPb) Nothing = Gtk.releaseObject oldPb
+releaseReplacedScaledPixbuf (Just oldPb) (Just newPb) = do
+  samePtr <-
+    Gtk.withManagedPtr oldPb $ \p1 ->
+      Gtk.withManagedPtr newPb $ \p2 ->
+        pure (p1 == p2)
+  unless samePtr $ Gtk.releaseObject oldPb
+
 autoFillImage ::
   (MonadIO m) =>
   Gtk.DrawingArea ->
@@ -224,93 +237,140 @@ autoFillImage drawArea getPixbuf orientation = liftIO $ do
 
   Gtk.widgetSetSizeRequest drawArea 16 16
 
-  cacheVar <-
-    MV.newMVar
-      AutoFillCache
-        { afRequestSize = 0,
-          afScaleFactor = 1,
-          afInsets = borderInfoZero,
-          afContentWidth = 1,
-          afContentHeight = 1,
-          afSourcePixbuf = Nothing,
-          afScaledPixbuf = Nothing,
-          afOffsetX = 0,
-          afOffsetY = 0
-        }
+  destroyedRef <- newIORef False
+  pendingSizeReqRef <- newIORef (Nothing :: Maybe (Int32, Int32))
 
-  let recompute force = do
-        allocation <- Gtk.widgetGetAllocation drawArea
-        allocW <- Gdk.getRectangleWidth allocation
-        allocH <- Gdk.getRectangleHeight allocation
-        insets <- getInsetInfo drawArea
-        scaleFactor <- Gtk.widgetGetScaleFactor drawArea
+  let emptyCache =
+        AutoFillCache
+          { afRequestSize = 0,
+            afScaleFactor = 1,
+            afInsets = borderInfoZero,
+            afContentWidth = 1,
+            afContentHeight = 1,
+            afSourcePixbuf = Nothing,
+            afScaledPixbuf = Nothing,
+            afOffsetX = 0,
+            afOffsetY = 0
+          }
 
-        let contentW = max 1 $ allocW - fromIntegral (borderWidth insets)
-            contentH = max 1 $ allocH - fromIntegral (borderHeight insets)
-            requestSize =
-              case orientation of
-                Gtk.OrientationHorizontal -> contentH
-                _ -> contentW
-            scaledFactor = max 1 scaleFactor
-            sourceRequestSize = max 1 $ requestSize * scaledFactor
+  cacheVar <- MV.newMVar emptyCache
 
-        Gtk.widgetSetSizeRequest
-          drawArea
-          (fromIntegral requestSize + fromIntegral (borderWidth insets))
-          (fromIntegral requestSize + fromIntegral (borderHeight insets))
+  let scheduleSizeRequest fromSizeAllocate targetReqW targetReqH = do
+        (curReqW, curReqH) <- Gtk.widgetGetSizeRequest drawArea
+        when (curReqW /= targetReqW || curReqH /= targetReqH) $
+          if fromSizeAllocate
+            then do
+              prevPending <- readIORef pendingSizeReqRef
+              writeIORef pendingSizeReqRef (Just (targetReqW, targetReqH))
+              when (isNothing prevPending) $
+                void $
+                  GLib.idleAdd GLib.PRIORITY_DEFAULT_IDLE $ do
+                    destroyed <- readIORef destroyedRef
+                    mTarget <- readIORef pendingSizeReqRef
+                    writeIORef pendingSizeReqRef Nothing
+                    unless destroyed $
+                      case mTarget of
+                        Just (w, h) -> Gtk.widgetSetSizeRequest drawArea w h
+                        Nothing -> pure ()
+                    pure GLib.SOURCE_REMOVE
+            else Gtk.widgetSetSizeRequest drawArea targetReqW targetReqH
 
-        old <- MV.readMVar cacheVar
-        srcFresh <-
-          if force || sourceRequestSize /= afRequestSize old
-            then getPixbuf sourceRequestSize
-            else pure Nothing
+      recompute fromSizeAllocate force = do
+        destroyed <- readIORef destroyedRef
+        unless destroyed $ do
+          allocation <- Gtk.widgetGetAllocation drawArea
+          allocW <- Gdk.getRectangleWidth allocation
+          allocH <- Gdk.getRectangleHeight allocation
+          let primaryAlloc =
+                case orientation of
+                  Gtk.OrientationHorizontal -> allocH
+                  _ -> allocW
 
-        let src = srcFresh <|> afSourcePixbuf old
-            needsRefit =
-              force
-                || sourceRequestSize /= afRequestSize old
-                || scaledFactor /= afScaleFactor old
-                || insets /= afInsets old
-                || contentW /= afContentWidth old
-                || contentH /= afContentHeight old
+          if primaryAlloc <= 1
+            then when force $ do
+              old <- MV.swapMVar cacheVar emptyCache
+              releaseReplacedScaledPixbuf (afScaledPixbuf old) Nothing
+            else do
+              insets <- getInsetInfo drawArea
+              scaleFactor <- Gtk.widgetGetScaleFactor drawArea
 
-        when needsRefit $ do
-          newCache <-
-            case src of
-              Nothing ->
-                pure
-                  old
-                    { afRequestSize = sourceRequestSize,
-                      afScaleFactor = scaledFactor,
-                      afInsets = insets,
-                      afContentWidth = contentW,
-                      afContentHeight = contentH,
-                      afSourcePixbuf = Nothing,
-                      afScaledPixbuf = Nothing,
-                      afOffsetX = 0,
-                      afOffsetY = 0
-                    }
-              Just pb -> do
-                (cw, ch, ox, oy, scaledM) <-
-                  fitPixbufToBox scaledFactor insets allocW allocH pb
-                pure
-                  old
-                    { afRequestSize = sourceRequestSize,
-                      afScaleFactor = scaledFactor,
-                      afInsets = insets,
-                      afContentWidth = cw,
-                      afContentHeight = ch,
-                      afSourcePixbuf = Just pb,
-                      afScaledPixbuf = scaledM,
-                      afOffsetX = ox,
-                      afOffsetY = oy
-                    }
+              let contentW = max 1 $ allocW - fromIntegral (borderWidth insets)
+                  contentH = max 1 $ allocH - fromIntegral (borderHeight insets)
+                  requestSize =
+                    case orientation of
+                      Gtk.OrientationHorizontal -> contentH
+                      _ -> contentW
+                  scaledFactor = max 1 scaleFactor
+                  sourceRequestSize = max 1 $ requestSize * scaledFactor
+                  targetReqW = fromIntegral requestSize + fromIntegral (borderWidth insets)
+                  targetReqH = fromIntegral requestSize + fromIntegral (borderHeight insets)
 
-          void $ MV.swapMVar cacheVar newCache
-          Gtk.widgetQueueDraw drawArea
+              scheduleSizeRequest fromSizeAllocate targetReqW targetReqH
 
-  void $ Gtk.onWidgetSizeAllocate drawArea $ \_ -> recompute False
-  void $ Gtk.onWidgetStyleUpdated drawArea $ recompute True
+              old <- MV.readMVar cacheVar
+              srcFresh <-
+                if force || sourceRequestSize /= afRequestSize old
+                  then getPixbuf sourceRequestSize
+                  else pure Nothing
+
+              let src =
+                    if force
+                      then srcFresh
+                      else srcFresh <|> afSourcePixbuf old
+                  needsRefit =
+                    force
+                      || sourceRequestSize /= afRequestSize old
+                      || scaledFactor /= afScaleFactor old
+                      || insets /= afInsets old
+                      || contentW /= afContentWidth old
+                      || contentH /= afContentHeight old
+
+              when needsRefit $ do
+                newCache <-
+                  case src of
+                    Nothing ->
+                      pure
+                        old
+                          { afRequestSize = sourceRequestSize,
+                            afScaleFactor = scaledFactor,
+                            afInsets = insets,
+                            afContentWidth = contentW,
+                            afContentHeight = contentH,
+                            afSourcePixbuf = Nothing,
+                            afScaledPixbuf = Nothing,
+                            afOffsetX = 0,
+                            afOffsetY = 0
+                          }
+                    Just pb -> do
+                      (cw, ch, ox, oy, scaledM) <-
+                        fitPixbufToBox scaledFactor insets allocW allocH pb
+                      pure
+                        old
+                          { afRequestSize = sourceRequestSize,
+                            afScaleFactor = scaledFactor,
+                            afInsets = insets,
+                            afContentWidth = cw,
+                            afContentHeight = ch,
+                            afSourcePixbuf = Just pb,
+                            afScaledPixbuf = scaledM,
+                            afOffsetX = ox,
+                            afOffsetY = oy
+                          }
+
+                replaced <- MV.swapMVar cacheVar newCache
+                releaseReplacedScaledPixbuf (afScaledPixbuf replaced) (afScaledPixbuf newCache)
+                Gtk.widgetQueueDraw drawArea
+
+  void $ Gtk.onWidgetSizeAllocate drawArea $ \_ -> recompute True False
+  void $ Gtk.onWidgetStyleUpdated drawArea $ recompute False True
+  void $ Gtk.onWidgetMap drawArea $ do
+    st <- MV.readMVar cacheVar
+    when (afRequestSize st == 0) $ recompute False False
+  void $ Gtk.onWidgetDestroy drawArea $ do
+    writeIORef destroyedRef True
+    writeIORef pendingSizeReqRef Nothing
+    replaced <- MV.swapMVar cacheVar emptyCache
+    releaseReplacedScaledPixbuf (afScaledPixbuf replaced) Nothing
 
   void $ Gtk.onWidgetDraw drawArea $ \ctx -> do
     st <- MV.readMVar cacheVar
@@ -338,7 +398,7 @@ autoFillImage drawArea getPixbuf orientation = liftIO $ do
           ctx
         pure True
 
-  pure $ recompute True
+  pure $ recompute False True
 
 autoFillImageNew ::
   (MonadIO m) =>

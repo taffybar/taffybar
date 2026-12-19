@@ -19,6 +19,7 @@ import Data.Coerce
 import Data.Foldable (traverse_)
 import Data.GI.Base (unsafeCastTo)
 import Data.GI.Base.GError
+import Data.GI.Base.ManagedPtr (freeBoxed, releaseObject, withManagedPtr)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.Int
 import Data.List
@@ -153,18 +154,58 @@ safePixbufNewFromFile =
     handleResult = id
 #endif
 
+safePixbufNewFromFileAtScale :: Int32 -> FilePath -> IO (Maybe Gdk.Pixbuf)
+safePixbufNewFromFileAtScale size filepath
+  | size <= 0 = safePixbufNewFromFile filepath
+  | otherwise =
+      handleResult . catchGErrorsAsNothing $
+        Gdk.pixbufNewFromFileAtScale filepath (-1) size True
+  where
+#if MIN_VERSION_gi_gdkpixbuf(2,0,26)
+    handleResult = fmap join
+#else
+    handleResult = id
+#endif
+
+scalePixbufToSizeAndRelease :: Int32 -> Gtk.Orientation -> Pixbuf -> IO Pixbuf
+scalePixbufToSizeAndRelease size orientation pixbuf
+  | size <= 0 = pure pixbuf
+  | otherwise = do
+      width <- getPixbufWidth pixbuf
+      height <- getPixbufHeight pixbuf
+      let alreadySized = case orientation of
+            Gtk.OrientationHorizontal -> height == size
+            _ -> width == size
+      if alreadySized
+        then pure pixbuf
+        else do
+          scaled <- scalePixbufToSize size orientation pixbuf
+          samePtr <-
+            withManagedPtr pixbuf $ \p1 ->
+              withManagedPtr scaled $ \p2 ->
+                pure (p1 == p2)
+          unless samePtr $ releaseObject pixbuf
+          pure scaled
+
 getIconPixbufByName :: Int32 -> T.Text -> Maybe String -> IO (Maybe Pixbuf)
 getIconPixbufByName size name themePath = do
   trayLogger DEBUG $ printf "Getting Pixbuf from name for %s" name
   themeForIcon <- getThemeWithOptionalSearchPath themePath
 
   let panelName = T.pack $ printf "%s-panel" name
-  -- Avoid relying on iconThemeHasIcon: it can be overly strict when fallback
-  -- loading is enabled. Just try to load and fall back if it fails.
+  -- Avoid relying on iconThemeHasIcon: it ignores unthemed icons (e.g.
+  -- share/pixmaps) and can be overly strict when fallback loading is enabled.
   let tryLoad :: T.Text -> IO (Maybe Pixbuf)
       tryLoad themedName =
         catchAny
-          (iconThemeLoadIcon themeForIcon themedName size themeLoadFlags)
+          ( do
+              mInfo <- iconThemeLookupIcon themeForIcon themedName size themeLoadFlags
+              case mInfo of
+                Nothing -> pure Nothing
+                Just info ->
+                  catchGErrorsAsNothing (Gtk.iconInfoLoadIcon info)
+                    `finally` releaseObject info
+          )
           (const $ pure Nothing)
 
   themedPixbuf <- do
@@ -184,7 +225,7 @@ getIconPixbufByName size name themePath = do
         if fileExists
           then return $ Just nameString
           else join <$> traverse (getIconPathFromThemePath nameString) themePath
-      join <$> traverse safePixbufNewFromFile maybeFile
+      join <$> traverse (safePixbufNewFromFileAtScale size) maybeFile
 
 getIconPathFromThemePath :: String -> String -> IO (Maybe String)
 getIconPathFromThemePath name themePath =
@@ -227,11 +268,19 @@ getIconPixbufFromByteString width height byteString
       let bytesPerPixel = 4
           rowStride = width * bytesPerPixel
           sampleBits = 8
-      pixbuf <- pixbufNewFromBytes bytes ColorspaceRgb True sampleBits width height rowStride
+      pixbuf <-
+        pixbufNewFromBytes bytes ColorspaceRgb True sampleBits width height rowStride
+          `finally` freeBoxed bytes
       -- The pixbuf returned by pixbufNewFromBytes is backed by immutable GBytes.
       -- Return a private copy so later overlay composition or caller transforms
-      -- never write into SNI-owned byte storage.
-      fromMaybe pixbuf <$> Gdk.pixbufCopy pixbuf
+      -- never write into SNI-owned byte storage, and immediately release the
+      -- temporary GBytes-backed pixbuf.
+      mCopy <- Gdk.pixbufCopy pixbuf
+      case mCopy of
+        Just copied -> do
+          releaseObject pixbuf
+          pure copied
+        Nothing -> pure pixbuf
   where
     expectedLength =
       fromIntegral width * fromIntegral height * 4
@@ -918,8 +967,9 @@ buildTray
                   printf
                     "Removed tray context for %s before widget realization."
                     (coerce name :: String)
-              removeWidget (Just ItemContext {contextButton = widgetToRemove}) =
+              removeWidget (Just ItemContext {contextButton = widgetToRemove}) = do
                 Gtk.containerRemove trayBox widgetToRemove
+                Gtk.widgetDestroy widgetToRemove
           updateHandler IconUpdated i = updateIconFromInfo i
           updateHandler OverlayIconUpdated i = updateIconFromInfo i
           updateHandler ToolTipUpdated info@ItemInfo {itemServiceName = name} =
@@ -928,38 +978,47 @@ buildTray
                 >>= traverse (flip setTooltipText info . contextButton)
           updateHandler _ _ = return ()
 
-          maybeAddOverlayToPixbuf size info pixbuf = do
-            destination <- fromMaybe pixbuf <$> Gdk.pixbufCopy pixbuf
-            _ <- runMaybeT $ do
-              let overlayHeight = floor (fromIntegral size * overlayScale)
-              overlayPixbuf <-
-                MaybeT $
+          maybeAddOverlayToPixbuf size info pixbuf
+            | maybe True null (overlayIconName info) && null (overlayIconPixmaps info) =
+                return pixbuf
+            | otherwise = do
+                let overlayHeight = floor (fromIntegral size * overlayScale)
+                mOverlay <-
                   getOverlayPixBufFromInfo overlayHeight info
-                    >>= traverse (scalePixbufToSize overlayHeight Gtk.OrientationHorizontal)
-              lift $ do
-                actualOHeight <- getPixbufHeight overlayPixbuf
-                actualOWidth <- getPixbufWidth overlayPixbuf
-                _mainHeight <- getPixbufHeight destination
-                _mainWidth <- getPixbufWidth destination
-                pixbufComposite
-                  overlayPixbuf
-                  destination
-                  0
-                  0
-                  actualOWidth
-                  actualOHeight
-                  0
-                  0
-                  1.0
-                  1.0
-                  InterpTypeBilinear
-                  255
-            return destination
+                    >>= traverse (scalePixbufToSizeAndRelease overlayHeight Gtk.OrientationHorizontal)
+                case mOverlay of
+                  Nothing -> return pixbuf
+                  Just overlayPixbuf ->
+                    ( do
+                        mCopy <- Gdk.pixbufCopy pixbuf
+                        let (destination, copied) =
+                              case mCopy of
+                                Just c -> (c, True)
+                                Nothing -> (pixbuf, False)
+                        actualOHeight <- getPixbufHeight overlayPixbuf
+                        actualOWidth <- getPixbufWidth overlayPixbuf
+                        pixbufComposite
+                          overlayPixbuf
+                          destination
+                          0
+                          0
+                          actualOWidth
+                          actualOHeight
+                          0
+                          0
+                          1.0
+                          1.0
+                          InterpTypeBilinear
+                          255
+                        when copied $ releaseObject pixbuf
+                        return destination
+                    )
+                      `finally` releaseObject overlayPixbuf
 
           getScaledPixBufFromInfo size info =
             getPixBufFromInfo size info
               >>= traverse
-                ( scalePixbufToSize size orientation
+                ( scalePixbufToSizeAndRelease size orientation
                     >=> maybeAddOverlayToPixbuf size info
                 )
 

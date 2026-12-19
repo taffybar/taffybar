@@ -1,3 +1,5 @@
+{-# LANGUAGE BangPatterns #-}
+
 -- | A vertical bar that can plot data in the range [0, 1].  The
 -- colors are configurable.
 module System.Taffybar.Widget.Generic.VerticalBar
@@ -27,8 +29,8 @@ import System.Taffybar.Widget.Util
 newtype VerticalBarHandle = VBH (MVar VerticalBarState)
 
 data VerticalBarState = VerticalBarState
-  { barIsBootstrapped :: Bool,
-    barPercent :: Double,
+  { barIsBootstrapped :: !Bool,
+    barPercent :: !Double,
     barCanvas :: DrawingArea,
     barConfig :: BarConfig
   }
@@ -87,11 +89,14 @@ defaultBarConfigIO c =
 -- | Update the bar value (clamped to @[0, 1]@) and queue a redraw.
 verticalBarSetPercent :: VerticalBarHandle -> Double -> IO ()
 verticalBarSetPercent (VBH mv) pct = do
-  s <- readMVar mv
-  let drawArea = barCanvas s
-  when (barIsBootstrapped s) $ do
-    modifyMVar_ mv (\s' -> return s' {barPercent = clamp 0 1 pct})
-    postGUIASync $ widgetQueueDraw drawArea
+  let !clamped = clamp 0 1 pct
+  mDrawArea <- modifyMVar mv $ \s ->
+    if barIsBootstrapped s
+      then
+        let !s' = s {barPercent = clamped}
+         in return (s', Just (barCanvas s))
+      else return (s, Nothing)
+  maybe (return ()) (postGUIASync . widgetQueueDraw) mDrawArea
 
 clamp :: Double -> Double -> Double -> Double
 clamp lo hi d = max lo $ min hi d
@@ -168,7 +173,8 @@ drawBar mv drawArea = do
   (w, h) <- widgetGetAllocatedSize drawArea
   s <- liftIO $ do
     s <- readMVar mv
-    modifyMVar_ mv (\s' -> return s' {barIsBootstrapped = True})
+    unless (barIsBootstrapped s) $
+      modifyMVar_ mv (\s' -> return s' {barIsBootstrapped = True})
     return s
   renderBar (barPercent s) (barConfig s) w h
 

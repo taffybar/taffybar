@@ -52,6 +52,7 @@ where
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.MVar
+import Control.Exception (finally)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Reader
@@ -161,6 +162,7 @@ networkManagerWifiIconNewWith config = do
   initialInfo <- liftIO $ runReaderT getWifiInfoState ctx
   infoVar <- liftIO $ newMVar initialInfo
   imageWidgetRef <- liftIO $ newIORef (error "imageWidget not initialised")
+  lastIconNamesRef <- liftIO $ newIORef (Nothing :: Maybe [String])
   let setIconForSize size = do
         iw <- readIORef imageWidgetRef
         styleCtx <- widgetGetStyleContext iw
@@ -169,16 +171,21 @@ networkManagerWifiIconNewWith config = do
         iconInfo <- lookupFirstIcon defaultTheme size iconNames
         traverse (extractPixbuf styleCtx) iconInfo
       extractPixbuf styleCtx iconInfo =
-        fst <$> iconInfoLoadSymbolicForContext iconInfo styleCtx
+        (fst <$> iconInfoLoadSymbolicForContext iconInfo styleCtx)
+          `finally` releaseObject iconInfo
   (imageWidget, updateImage) <- scalingImage setIconForSize OrientationHorizontal
   liftIO $ do
     writeIORef imageWidgetRef imageWidget
     let updateWidget info = do
           _ <- swapMVar infoVar info
           (_, tooltipText) <- formatWifiWidget (iconTooltipAsLabelConfig config) info
+          let iconNames = wifiIconCandidates config info
           postGUIASync $ do
             widgetSetTooltipMarkup imageWidget tooltipText
-            updateImage
+            prevNames <- readIORef lastIconNamesRef
+            when (prevNames /= Just iconNames) $ do
+              writeIORef lastIconNamesRef (Just iconNames)
+              updateImage
     void $ onWidgetRealize imageWidget $ updateWidget initialInfo
     (toWidget =<< channelWidgetNew imageWidget chan updateWidget)
       >>= (`widgetSetClassGI` "network-manager-wifi-icon")
@@ -405,6 +412,7 @@ networkManagerNetworkIconNewWith config = do
   initialInfo <- liftIO $ runReaderT getNetworkInfoState ctx
   infoVar <- liftIO $ newMVar initialInfo
   imageWidgetRef <- liftIO $ newIORef (error "imageWidget not initialised")
+  lastIconNamesRef <- liftIO $ newIORef (Nothing :: Maybe [String])
   let setIconForSize size = do
         iw <- readIORef imageWidgetRef
         styleCtx <- widgetGetStyleContext iw
@@ -413,16 +421,21 @@ networkManagerNetworkIconNewWith config = do
         iconInfo <- lookupFirstIcon defaultTheme size iconNames
         traverse (extractPixbuf styleCtx) iconInfo
       extractPixbuf styleCtx iconInfo =
-        fst <$> iconInfoLoadSymbolicForContext iconInfo styleCtx
+        (fst <$> iconInfoLoadSymbolicForContext iconInfo styleCtx)
+          `finally` releaseObject iconInfo
   (imageWidget, updateImage) <- scalingImage setIconForSize OrientationHorizontal
   liftIO $ do
     writeIORef imageWidgetRef imageWidget
     let updateWidget info = do
           _ <- swapMVar infoVar info
           (_, tooltipText) <- formatNetworkWidget (iconTooltipAsNetworkLabelConfig config) info
+          let iconNames = networkIconCandidates config info
           postGUIASync $ do
             widgetSetTooltipMarkup imageWidget tooltipText
-            updateImage
+            prevNames <- readIORef lastIconNamesRef
+            when (prevNames /= Just iconNames) $ do
+              writeIORef lastIconNamesRef (Just iconNames)
+              updateImage
     void $ onWidgetRealize imageWidget $ updateWidget initialInfo
     (toWidget =<< channelWidgetNew imageWidget chan updateWidget)
       >>= (`widgetSetClassGI` "network-manager-network-icon")
