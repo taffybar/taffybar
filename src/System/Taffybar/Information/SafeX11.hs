@@ -40,6 +40,7 @@ import Control.Monad.Trans.Maybe (MaybeT (..))
 import Data.Either.Combinators
 import Data.Typeable
 import Foreign hiding (void)
+import Foreign.C.String
 import Foreign.C.Types
 import GHC.ForeignPtr
 import Graphics.X11.Xlib
@@ -143,15 +144,65 @@ withErrorHandler new_handler action = do
 
 deriving instance Show ErrorEvent
 
+foreign import ccall unsafe "X11/Xlib.h XGetErrorText"
+  xGetErrorText :: Display -> CInt -> CString -> CInt -> IO CInt
+
+foreign import ccall unsafe "X11/Xlib.h XGetErrorDatabaseText"
+  xGetErrorDatabaseText ::
+    Display -> CString -> CString -> CString -> CString -> CInt -> IO CInt
+
+withTextBuffer :: (CString -> CInt -> IO a) -> IO String
+withTextBuffer fill =
+  allocaBytes bufferSize $ \buf -> do
+    poke buf 0
+    _ <- fill buf (fromIntegral bufferSize)
+    peekCString buf
+  where
+    bufferSize = 256
+
+describeErrorCode :: Display -> CInt -> IO String
+describeErrorCode display code =
+  withTextBuffer $ xGetErrorText display code
+
+describeRequestCode :: Display -> CUChar -> IO String
+describeRequestCode display code =
+  withCString "XRequest" $ \name ->
+    withCString (show code) $ \message ->
+      withCString ("request " ++ show code) $ \def ->
+        withTextBuffer $ xGetErrorDatabaseText display name message def
+
+-- | Errors caused by a window disappearing between when taffybar learned about
+-- it and when one of its requests reached the server. These are unavoidable
+-- and harmless, so they are not worth a warning.
+isDestroyedResourceError :: ErrorEvent -> Bool
+isDestroyedResourceError ee =
+  fromIntegral (ev_error_code ee) `elem` [badWindow, badDrawable]
+
+formatX11Error :: Display -> ErrorEvent -> IO String
+formatX11Error display ee = do
+  errorText <- describeErrorCode display $ fromIntegral $ ev_error_code ee
+  requestText <- describeRequestCode display $ ev_request_code ee
+  return $
+    printf
+      "X11 error %s (code %d) from %s (major %d, minor %d) on resource 0x%x, serial %d"
+      errorText
+      (fromIntegral (ev_error_code ee) :: Int)
+      requestText
+      (fromIntegral (ev_request_code ee) :: Int)
+      (fromIntegral (ev_minor_code ee) :: Int)
+      (fromIntegral (ev_resourceid ee) :: Integer)
+      (fromIntegral (ev_serialnum ee) :: Integer)
+
 startHandlingX11Requests :: IO ()
 startHandlingX11Requests =
   withErrorHandler handleError handleX11Requests
   where
-    handleError _ xerrptr = do
+    handleError display xerrptr = do
       ee <- getErrorEvent xerrptr
-      logHere WARNING $
-        printf "Handling X11 error with error handler: %s" $
-          show ee
+      message <- formatX11Error display ee
+      if isDestroyedResourceError ee
+        then logHere DEBUG $ message ++ " (the window was likely destroyed)"
+        else logHere WARNING message
 
 handleX11Requests :: IO ()
 handleX11Requests = forever $ mask $ \restore -> do
