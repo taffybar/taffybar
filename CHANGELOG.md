@@ -1,3 +1,12 @@
+# 7.4.7
+
+## Fixes & Performance
+
+* Make X11 error logs readable: name the error and request (e.g. `BadWindow`
+  from `X_GetProperty`) instead of dumping the raw `ErrorEvent`, and log the
+  unavoidable `BadWindow`/`BadDrawable` errors from windows destroyed
+  mid-request at DEBUG instead of WARNING (#549).
+
 # 7.4.6
 
 ## Fixes & Performance
